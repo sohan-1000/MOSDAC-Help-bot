@@ -4,7 +4,7 @@
 torch>=1.13.1
 transformers==4.30.2
 sentence-transformers==2.2.2
-datasets>=2.14.0
+datasets==2.14.7
 huggingface_hub==0.14.1  # Compatible with sentence-transformers 2.2.2 (has cached_download)
 accelerate==0.18.0  # Compatible with transformers 4.30.2 and hf_hub 0.14.x
 scikit-learn

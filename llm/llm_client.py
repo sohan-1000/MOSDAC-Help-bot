@@ -69,6 +69,8 @@ class LLMClient:
                 temperature=0.8,
                 top_p=0.9,
                 repetition_penalty=1.2,
+                no_repeat_ngram_size=4,
+                length_penalty=0.9,
                 early_stopping=True
             )
             

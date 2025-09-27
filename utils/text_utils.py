@@ -1,6 +1,7 @@
 import re
 import os
 import json
+from urllib.parse import urlparse, urlunparse
 
 # Try to load spaCy model safely; fall back to a simple sentence splitter if unavailable
 try:
@@ -78,22 +79,74 @@ def load_documents(json_path: str):
         cleaned = clean_text(raw_text)
         print(cleaned)
         if len(cleaned) > 100:  # Only keep substantial content
-            # Clean and dedupe links
+            # Clean, filter and dedupe links
+            def _is_required_link(href: str) -> bool:
+                if not href or not isinstance(href, str):
+                    return False
+                href = href.strip()
+                # Drop javascript/mailto/tel and fragments
+                if href.lower().startswith(("javascript:", "mailto:", "tel:")):
+                    return False
+                # Must be http(s)
+                if not href.lower().startswith(("http://", "https://")):
+                    return False
+                u = urlparse(href)
+                # Domain allowlist (www.mosdac.gov.in and mosdac.gov.in)
+                if u.hostname not in {"www.mosdac.gov.in", "mosdac.gov.in"}:
+                    return False
+                # Exclude internal/auth/utility paths
+                path = u.path or "/"
+                lower_path = path.lower()
+                excluded_path_prefixes = (
+                    "/internal/",
+                    "/user/",
+                    "/admin",
+                    "/login",
+                    "/logout",
+                    "/register",
+                    "/registration",
+                    "/rss",
+                )
+                if any(lower_path.startswith(p) for p in excluded_path_prefixes):
+                    return False
+                # Exclude homepage-only links ("/")
+                if lower_path == "/":
+                    return False
+                # Exclude binary/static file extensions
+                excluded_exts = {
+                    ".pdf", ".zip", ".rar", ".7z", ".csv", ".xls", ".xlsx",
+                    ".doc", ".docx", ".ppt", ".pptx", ".mp4", ".mp3", ".wav",
+                    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".css", ".js"
+                }
+                for ext in excluded_exts:
+                    if lower_path.endswith(ext):
+                        return False
+                return True
+
+            def _normalize_url(href: str) -> str:
+                u = urlparse(href)
+                # Remove fragments and query to avoid duplicates differing only by them
+                u = u._replace(fragment="", query="")
+                # Remove trailing slash except root
+                path = u.path
+                if path.endswith("/") and path != "/":
+                    u = u._replace(path=path.rstrip("/"))
+                return urlunparse(u)
+
             raw_links = content.get("links", [])
+            cleaned_links = []
+            seen = set()
             if isinstance(raw_links, list):
-                cleaned_links = []
-                seen = set()
                 for link in raw_links:
                     if not isinstance(link, str):
                         continue
-                    l = link.strip()
-                    if not l or l.lower().startswith("javascript:"):
+                    href = link.strip()
+                    if not _is_required_link(href):
                         continue
-                    if l not in seen:
-                        cleaned_links.append(l)
-                        seen.add(l)
-            else:
-                cleaned_links = []
+                    norm = _normalize_url(href)
+                    if norm not in seen:
+                        cleaned_links.append(norm)
+                        seen.add(norm)
 
             metadata = {
                 # Basic metadata

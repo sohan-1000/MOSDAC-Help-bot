@@ -22,6 +22,64 @@ from llm.llm_client import LLMClient
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# --- Answer post-processing utilities ---
+import re
+
+def _sanitize_answer(text: str) -> str:
+    """Clean up repetition and normalize whitespace while preserving Markdown headings.
+
+    - Keeps section headings (lines starting with '#').
+    - Deduplicates repeating sentences while preserving order.
+    - Collapses extra whitespace.
+    - Limits total sentences to a reasonable length for readability.
+    """
+    if not text:
+        return text
+
+    lines = text.splitlines()
+    cleaned_lines = []
+    seen_sentences = set()
+
+    sentence_split = re.compile(r"(?<=[.!?])\s+")
+
+    for line in lines:
+        if line.strip().startswith('#'):
+            # Always keep headings as-is, but collapse trailing spaces
+            cleaned_lines.append(line.rstrip())
+            continue
+
+        # Split non-heading lines into sentences and dedupe
+        sentences = sentence_split.split(line.strip()) if line.strip() else []
+        kept = []
+        for s in sentences:
+            s_norm = re.sub(r"\s+", " ", s).strip()
+            if not s_norm:
+                continue
+            key = s_norm.lower()
+            if key in seen_sentences:
+                continue
+            seen_sentences.add(key)
+            kept.append(s_norm)
+            # Hard cap to avoid very long sections
+            if len(seen_sentences) > 60:
+                break
+        if kept:
+            cleaned_lines.append(" ".join(kept))
+
+    # Collapse multiple blank lines
+    result = []
+    blank = 0
+    for l in cleaned_lines:
+        if l.strip() == "":
+            blank += 1
+            if blank > 1:
+                continue
+        else:
+            blank = 0
+        result.append(l)
+
+    return "\n".join(result).strip()
+
 # Initialize FastAPI app
 app = FastAPI(
     title="MOSDAC AI Help Bot API",
@@ -140,11 +198,23 @@ async def answer_endpoint(request: SearchRequest):
         contexts = [r.get("text", "") for r in search_results]
         contexts = [c for c in contexts if c.strip()][:min(request.top_k, 3)]
 
+        # Normalize intent -> template key for LLM
+        raw_intent = intent_result['intent']
+        if hasattr(raw_intent, 'value'):
+            raw_intent = raw_intent.value
+        raw_intent_str = str(raw_intent).lower()
+        if 'data' in raw_intent_str and 'access' in raw_intent_str:
+            llm_intent_key = 'data_access'
+        elif 'tech' in raw_intent_str:
+            llm_intent_key = 'technical'
+        else:
+            llm_intent_key = 'information'
+
         # Generate answer via LLM first; fallback only if it fails
         answer_text = None
         if llm_client is not None:
             try:
-                llm_resp = llm_client.generate_response(request.query, contexts, query_type=str(intent_result['intent']))
+                llm_resp = llm_client.generate_response(request.query, contexts, query_type=llm_intent_key)
                 if isinstance(llm_resp, dict):
                     answer_text = llm_resp.get('text')
                 else:
@@ -153,9 +223,42 @@ async def answer_endpoint(request: SearchRequest):
                 logger.warning(f"LLM generation failed, using fallback. Details: {llm_e}")
 
         if not answer_text:
-            # Fallback: stitch together top contexts or echo a friendly message if none
+            # Fallback: provide a structured Markdown answer using retrieved contexts
             joined = "\n\n".join(contexts) if contexts else "No high-confidence passages were retrieved."
-            answer_text = f"Here's a summary from retrieved content:\n\n{joined}"
+            if llm_intent_key == 'data_access':
+                answer_text = (
+                    "## Answer\n"
+                    "Here is a concise overview derived from the retrieved content.\n\n"
+                    "## Step-by-step\n"
+                    f"1. Review the relevant instructions below.\n\n"
+                    "## Requirements\n"
+                    "- Registration or appropriate credentials may be required.\n\n"
+                    "## Context excerpts\n"
+                    f"{joined}"
+                )
+            elif llm_intent_key == 'technical':
+                answer_text = (
+                    "## Answer\n"
+                    "Technical details compiled from retrieved passages.\n\n"
+                    "## Specifications\n"
+                    "- See context excerpts for exact values and notes.\n\n"
+                    "## Notes\n"
+                    "- This is a fallback summary without model generation.\n\n"
+                    "## Context excerpts\n"
+                    f"{joined}"
+                )
+            else:
+                answer_text = (
+                    "## Answer\n"
+                    "Summary compiled from the retrieved content.\n\n"
+                    "## Key points\n"
+                    "- Refer to the context excerpts below.\n\n"
+                    "## Context excerpts\n"
+                    f"{joined}"
+                )
+
+        # Final cleanup of the answer to remove repeated sentences/phrases
+        answer_text = _sanitize_answer(answer_text)
 
         # Extract citations/sources if available
         sources = []
@@ -170,7 +273,7 @@ async def answer_endpoint(request: SearchRequest):
             "answer": answer_text,
             "intent": intent_result['intent'],
             "confidence": float(intent_result['confidence']),
-            "sources": sources[:5],
+            "sources": sources[:2],
             "search": {
                 "query": request.query,
                 "processed_query": search_results[0].get('metadata', {}).get('processed_query', request.query) if search_results else request.query,

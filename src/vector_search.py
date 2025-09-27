@@ -5,6 +5,7 @@ from typing import List, Dict, Any, Optional, Tuple
 import logging
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sentence_transformers import SentenceTransformer
@@ -195,6 +196,7 @@ def search(
     try:
         # Process the query
         processed_query = query_processor.clean_query(query)
+        query_tokens = set(processed_query.split()) if processed_query else set()
         
         # Get search results
         results = hybrid_retriever.search(
@@ -203,6 +205,25 @@ def search(
             filter_metadata=filters or {}
         )
         
+        # Helpers to check link relevance
+        def _on_domain(u: str) -> bool:
+            try:
+                h = urlparse(u).hostname
+                return h in {"www.mosdac.gov.in", "mosdac.gov.in"}
+            except Exception:
+                return False
+
+        def _is_relevant_link(u: str) -> bool:
+            if not u or not isinstance(u, str):
+                return False
+            if not _on_domain(u):
+                return False
+            path = (urlparse(u).path or "/").lower()
+            if path == "/":
+                return False
+            # simple lexical relevance: any query token appears in the URL path
+            return any(t in path for t in query_tokens if len(t) >= 3)
+
         # Format results
         formatted_results = []
         for result in results:
@@ -214,12 +235,34 @@ def search(
             if isinstance(metadata, dict) and 'metadata' in metadata:
                 metadata = metadata['metadata']
             
+            # Source URL for the hit
+            source_url = metadata.get('source_url') or metadata.get('url')
+            # Candidate links from page metadata
+            links_meta = metadata.get('links', []) if isinstance(metadata, dict) else []
+            if not isinstance(links_meta, list):
+                links_meta = []
+            # Filter and dedupe links by relevance to query
+            seen = set()
+            filtered_links = []
+            for link in links_meta:
+                if isinstance(link, str) and _is_relevant_link(link):
+                    if link not in seen:
+                        filtered_links.append(link)
+                        seen.add(link)
+                # Limit to avoid very long responses
+                if len(filtered_links) >= 2:
+                    break
+            # Always include the page itself if on-domain and not present
+            if source_url and _on_domain(source_url) and source_url not in seen:
+                filtered_links.insert(0, source_url)
+
             formatted_results.append({
                 'text': document_text,  # Use the actual document text
                 'score': float(result.get('score', 0.0)),
                 'metadata': {
                     'metadata': metadata,  # Keep the nested structure for compatibility
-                    'id': result.get('id', '')
+                    'id': result.get('id', ''),
+                    'links': filtered_links
                 },
                 'explanation': result.get('explanation', '')
             })
